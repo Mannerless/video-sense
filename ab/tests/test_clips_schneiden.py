@@ -96,4 +96,70 @@ with tempfile.TemporaryDirectory() as tmp:
     assert {p.name for p in tmp.iterdir()} == {"videos", "skipped", "stopped"}
     print("A half-written clip is removed.")
 
+
+    # A link must add only the video it downloaded, not earlier downloads in
+    # ab/quellen/, and a failed or missing download must not stop the run.
+    # subprocess.run is faked here, so nothing is downloaded.
+    echt_run = subprocess.run
+    quellen = tmp / "quellen"
+    quellen.mkdir()
+    (quellen / "old1.mp4").write_bytes(b"old")
+    (quellen / "old2.mp4").write_bytes(b"old")
+    aufrufe = []
+
+    def falscher_download(cmd, **kwargs):
+        if cmd[0] != "yt-dlp":
+            return echt_run(cmd, **kwargs)
+        aufrufe.append(cmd)
+        url = cmd[-1]
+        if "kaputt" in url:
+            raise subprocess.CalledProcessError(1, cmd, stderr="ERROR: unable to download")
+        if "ohne-werkzeug" in url:
+            raise FileNotFoundError(2, "No such file or directory", "yt-dlp")
+        ziel = quellen / ("schon-da.mp4" if "schon-da" in url else "neu.mp4")
+        ziel.write_bytes((videos / "a.mp4").read_bytes())  # a real video, so main() can cut it
+        return subprocess.CompletedProcess(cmd, 0, stdout=f"{ziel}\n", stderr="")
+
+    def sammeln(eingaben):
+        aus, fehler = io.StringIO(), io.StringIO()
+        with mock.patch.object(clips_schneiden, "QUELLEN", quellen), \
+                mock.patch.object(clips_schneiden.subprocess, "run", falscher_download), \
+                contextlib.redirect_stdout(aus), contextlib.redirect_stderr(fehler):
+            gefunden = clips_schneiden.quellen_sammeln(eingaben)
+        return [g.name for g in gefunden], fehler.getvalue()
+
+    namen, _ = sammeln(["https://example.com/v"])
+    assert namen == ["neu.mp4"], namen
+    assert "--print" in aufrufe[-1] and "after_move:filepath" in aufrufe[-1], aufrufe[-1]
+    print("A link adds only its own video, not earlier downloads.")
+
+    namen, _ = sammeln(["https://example.com/schon-da"])
+    assert namen == ["schon-da.mp4"], namen
+    print("A link whose video was already downloaded adds only that video.")
+
+    namen, fehler = sammeln(["https://example.com/kaputt", "https://example.com/ohne-werkzeug",
+                             str(videos / "a.mp4"), "fehlt.mp4"])
+    assert namen == ["a.mp4"], namen
+    zeilen = fehler.strip().splitlines()
+    assert "Download fehlgeschlagen: https://example.com/kaputt" in zeilen, fehler
+    assert any(z.startswith("yt-dlp nicht gefunden") and "ohne-werkzeug" in z for z in zeilen), fehler
+    assert "Nicht gefunden: fehlt.mp4" in zeilen, fehler
+    assert "Traceback" not in fehler, fehler
+    print("A failed download and a missing yt-dlp print one line each, the other inputs are still collected.")
+
+    # Through main(): the local file after a broken link is still cut.
+    out = tmp / "nach-fehler"
+    out.mkdir()
+    text = io.StringIO()
+    with mock.patch.object(clips_schneiden, "QUELLEN", quellen), \
+            mock.patch.object(clips_schneiden, "CLIPS", out / "clips"), \
+            mock.patch.object(clips_schneiden, "JSON_DATEI", out / "clips.json"), \
+            mock.patch.object(clips_schneiden.subprocess, "run", falscher_download), \
+            mock.patch.object(sys, "argv", ["clips_schneiden.py", "https://example.com/kaputt",
+                                            "https://example.com/v", str(videos / "a.mp4")]), \
+            contextlib.redirect_stdout(text), contextlib.redirect_stderr(io.StringIO()):
+        clips_schneiden.main()
+    check_output(out, {"neu.mp4", "a.mp4"})
+    print("After a failed download, main() still cuts the downloaded video and the local file.")
+
 print("All checks passed.")
