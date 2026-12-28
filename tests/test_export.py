@@ -242,6 +242,34 @@ class ExportEdlTest(unittest.TestCase):
             for i in event_idx:
                 self.assertEqual(lines[i + 1], "* FROM CLIP NAME: clip.mp4")
 
+    def test_edl_from_clip_name_replaces_line_breaks_posix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": "/home/me/videos/holi\nday.mp4"},
+                           "szenen": szenen(0.0, 1.2, 3.0)})
+            text = edl_text(tmp)
+            self.assertEqual(text.count("* FROM CLIP NAME: holi day.mp4"), 2)
+            self.assertNotIn("holi\nday.mp4", text)
+            lines = text.splitlines()
+            event_idx = [i for i, line in enumerate(lines) if re.match(r"^\d{3}  AX ", line)]
+            self.assertEqual(len(event_idx), 2)
+            for i in event_idx:
+                self.assertEqual(lines[i + 1], "* FROM CLIP NAME: holi day.mp4")
+                self.assertNotIn("\n", lines[i + 1])
+
+    def test_edl_from_clip_name_replaces_line_breaks_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": "C:\\Users\\me\\Videos\\holi\nday.mp4"},
+                           "szenen": szenen(0.0, 1.2, 3.0)})
+            text = edl_text(tmp)
+            self.assertEqual(text.count("* FROM CLIP NAME: holi day.mp4"), 2)
+            self.assertNotIn("holi\nday.mp4", text)
+            self.assertNotIn("C:\\Users\\me\\Videos", text)
+            lines = text.splitlines()
+            event_idx = [i for i, line in enumerate(lines) if re.match(r"^\d{3}  AX ", line)]
+            self.assertEqual(len(event_idx), 2)
+            for i in event_idx:
+                self.assertEqual(lines[i + 1], "* FROM CLIP NAME: holi day.mp4")
+
     def test_edl_omits_clip_name_when_path_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
             schreibe(tmp, {"video": {"fps": 25}, "szenen": szenen(0.0, 1.0, 2.0)})

@@ -39,7 +39,7 @@ def dateiname(pfad):
     text = str(pfad).strip().replace("\\", "/").rstrip("/")
     if not text:
         return ""
-    return text.rsplit("/", 1)[-1]
+    return text.rsplit("/", 1)[-1].replace("\n", " ")
 
 
 def lies_messungen(ordner):
