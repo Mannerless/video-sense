@@ -1,8 +1,10 @@
-"""Export cuts and beats as CSV from a small made-up measurements file."""
+"""Export cuts and beats as CSV, and scenes as a CMX3600 EDL, from made-up measurements."""
 import contextlib
 import csv
 import io
 import json
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -21,6 +23,31 @@ def schreibe(ordner, daten):
 def lese(pfad):
     with open(pfad, encoding="utf-8", newline="") as fh:
         return list(csv.reader(fh))
+
+
+def szenen(*grenzen):
+    """Scenes from consecutive boundaries in seconds: szenen(0, 1.2, 3) -> two scenes."""
+    return [{"nr": i + 1, "start": a, "ende": b, "dauer": round(b - a, 3)}
+            for i, (a, b) in enumerate(zip(grenzen, grenzen[1:]))]
+
+
+def edl_text(ordner):
+    return Path(export.exportiere(ordner, "edl")).read_text(encoding="utf-8")
+
+
+def edl_ereignisse(text):
+    """Parse CMX3600 event lines into (src_in, src_out, rec_in, rec_out)."""
+    zeilen = []
+    for line in text.splitlines():
+        m = re.match(
+            r"^(\d{3})  AX       V     C        "
+            r"(\d{2}:\d{2}:\d{2}:\d{2}) (\d{2}:\d{2}:\d{2}:\d{2}) "
+            r"(\d{2}:\d{2}:\d{2}:\d{2}) (\d{2}:\d{2}:\d{2}:\d{2})$",
+            line,
+        )
+        if m:
+            zeilen.append(m.group(2, 3, 4, 5))
+    return zeilen
 
 
 class ExportTest(unittest.TestCase):
@@ -62,6 +89,117 @@ class ExportTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 export.exportiere(tmp)
             self.assertIn("anker.json", str(cm.exception))
+
+
+class ExportEdlTest(unittest.TestCase):
+    def test_edl_25fps_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25}, "szenen": szenen(0.0, 1.2, 3.0, 4.04)})
+            name = Path(tmp).name
+            self.assertEqual(edl_text(tmp), (
+                "TITLE: %s\n"
+                "FCM: NON-DROP FRAME\n"
+                "\n"
+                "001  AX       V     C        00:00:00:00 00:00:01:05 00:00:00:00 00:00:01:05\n"
+                "002  AX       V     C        00:00:01:05 00:00:03:00 00:00:01:05 00:00:03:00\n"
+                "003  AX       V     C        00:00:03:00 00:00:04:01 00:00:03:00 00:00:04:01\n"
+            ) % name)
+            self.assertEqual(Path(tmp, "schnitte.edl").read_text(encoding="utf-8"), edl_text(tmp))
+
+    def test_edl_2997fps_exact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 29.97}, "szenen": szenen(0.0, 1.0, 2.5, 10.0)})
+            name = Path(tmp).name
+            self.assertEqual(edl_text(tmp), (
+                "TITLE: %s\n"
+                "FCM: NON-DROP FRAME\n"
+                "\n"
+                "001  AX       V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+                "002  AX       V     C        00:00:01:00 00:00:02:15 00:00:01:00 00:00:02:15\n"
+                "003  AX       V     C        00:00:02:15 00:00:10:00 00:00:02:15 00:00:10:00\n"
+            ) % name)
+
+    def test_edl_2398fps_maps_rounded_ntsc_rate(self):
+        # Stored 23.98 is 23.976 rounded to two decimals. 25 s * 23.98 = 599.5 -> frame 600,
+        # but 25 s * 24000/1001 = 599.400... -> frame 599 = 00:00:24:23 at a 24-frame base.
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 23.98}, "szenen": szenen(0.0, 1.0, 25.0)})
+            name = Path(tmp).name
+            self.assertEqual(edl_text(tmp), (
+                "TITLE: %s\n"
+                "FCM: NON-DROP FRAME\n"
+                "\n"
+                "001  AX       V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+                "002  AX       V     C        00:00:01:00 00:00:24:23 00:00:01:00 00:00:24:23\n"
+            ) % name)
+
+    def test_edl_5994fps_maps_rounded_ntsc_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 59.94}, "szenen": szenen(0.0, 1.0, 2.0)})
+            name = Path(tmp).name
+            self.assertEqual(edl_text(tmp), (
+                "TITLE: %s\n"
+                "FCM: NON-DROP FRAME\n"
+                "\n"
+                "001  AX       V     C        00:00:00:00 00:00:01:00 00:00:00:00 00:00:01:00\n"
+                "002  AX       V     C        00:00:01:00 00:00:02:00 00:00:01:00 00:00:02:00\n"
+            ) % name)
+
+    def test_edl_events_are_contiguous(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # Scene 1 ends at 1.221 (frame 31 at 25 fps) while scene 2 starts at 1.219
+            # (frame 30). Converting each boundary once from the scene starts keeps
+            # event 1's end equal to event 2's start.
+            schreibe(tmp, {"video": {"fps": 25}, "szenen": [
+                {"nr": 1, "start": 0.0, "ende": 1.221},
+                {"nr": 2, "start": 1.219, "ende": 2.5},
+                {"nr": 3, "start": 2.5, "ende": 4.0},
+            ]})
+            events = edl_ereignisse(edl_text(tmp))
+            self.assertEqual(len(events), 3)
+            for prev, nxt in zip(events, events[1:]):
+                self.assertEqual(prev[1], nxt[0])
+                self.assertEqual(prev[3], nxt[2])
+            self.assertEqual(events[0][0], "00:00:00:00")
+            self.assertEqual(events[-1][1], "00:00:04:00")
+
+    def test_edl_cli_writes_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25}, "szenen": szenen(0.0, 2.0)})
+            out = subprocess.check_output(
+                [sys.executable, str(ROOT / "scripts" / "export.py"), tmp, "--format", "edl"],
+                text=True,
+            )
+            self.assertEqual(Path(out.strip()).name, "schnitte.edl")
+            self.assertTrue(Path(tmp, "schnitte.edl").is_file())
+
+    def test_edl_missing_scenes_gives_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25}, "schnitte": [1.0]})
+            with self.assertRaises(SystemExit) as cm:
+                export.exportiere(tmp, "edl")
+            self.assertIn("scene", str(cm.exception).lower())
+
+    def test_edl_missing_fps_gives_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {}, "szenen": szenen(0.0, 1.0)})
+            with self.assertRaises(SystemExit) as cm:
+                export.exportiere(tmp, "edl")
+            self.assertIn("fps", str(cm.exception).lower())
+
+    def test_csv_still_works_without_scenes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25}, "schnitte": [1.0], "ton": {"beats": []}})
+            ziel = export.exportiere(tmp, "csv")
+            self.assertEqual(lese(ziel), [["type", "seconds", "frame"], ["cut", "1.0", "25"]])
+
+    def test_german_keys_only_in_lies_messungen(self):
+        quelle = (ROOT / "scripts" / "export.py").read_text(encoding="utf-8")
+        helper = quelle.split("def lies_messungen", 1)[1].split("\ndef ", 1)[0]
+        rest = quelle.replace(helper, "")
+        for key in ('"szenen"', '"schnitte"', '"start"', '"ende"', '"video"', '"fps"', '"ton"', '"beats"'):
+            self.assertIn(key, helper)
+            self.assertNotIn(key, rest)
 
 
 if __name__ == "__main__":

@@ -103,6 +103,12 @@ Export cuts and beats of a finished analysis as a CSV table (columns `type`, `se
 python scripts/export.py <output folder> --format csv
 ```
 
+Export the scene cut list as a CMX3600 EDL for Premiere Pro and DaVinci Resolve:
+
+```
+python scripts/export.py <output folder> --format edl
+```
+
 ## What it measures
 
 - **Cuts and rhythm:** scenes, cut intervals, a motion curve as the video's "pulse" (`anker.py`, `erleben.py`)

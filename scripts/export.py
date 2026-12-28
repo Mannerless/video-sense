@@ -1,10 +1,19 @@
 #!/usr/bin/env python3
-"""Export cuts and beats of a finished analysis as a CSV table.
+"""Export cuts and beats of a finished analysis as CSV, or scenes as a CMX3600 EDL.
 
     python scripts/export.py <output folder> --format csv
+    python scripts/export.py <output folder> --format edl
 
-Reads <output folder>/anker.json and writes <output folder>/ereignisse.csv with
+CSV reads <output folder>/anker.json and writes <output folder>/ereignisse.csv with
 one row per event, sorted by time: type (cut or beat), seconds, frame.
+
+EDL writes <output folder>/schnitte.edl with one event per scene, for Premiere Pro
+and DaVinci Resolve. Timecode is HH:MM:SS:FF on a whole-number frame base
+(round(fps): 24 for 23.98, 30 for 29.97, 60 for 59.94). Stored frame rates are
+rounded to two decimals, so 23.98 / 29.97 / 59.94 are mapped back to the exact
+NTSC rates 24000/1001, 30000/1001 and 60000/1001 before seconds become frames.
+Each scene boundary is converted to a frame once and reused as the end of one
+event and the start of the next, so events never overlap and never leave gaps.
 """
 import argparse
 import csv
@@ -12,9 +21,20 @@ import json
 import sys
 from pathlib import Path
 
+# anker.json stores fps rounded to two decimals (23.976 becomes 23.98).
+NTSC_FPS = (
+    (23.98, 24000 / 1001),
+    (23.976, 24000 / 1001),
+    (29.97, 30000 / 1001),
+    (59.94, 60000 / 1001),
+)
+
 
 def lies_messungen(ordner):
-    """Read anker.json and return (cuts, beats, fps). Only place with the German keys."""
+    """Read anker.json and return (cuts, beats, fps, scenes). Only place with the German keys.
+
+    scenes is a list of (start, ende) in seconds.
+    """
     datei = Path(ordner) / "anker.json"
     try:
         daten = json.loads(datei.read_text(encoding="utf-8"))
@@ -29,8 +49,10 @@ def lies_messungen(ordner):
         ton = daten.get("ton") or {}
         beats = ton.get("beats") or []
         fps = (daten.get("video") or {}).get("fps")
-        return [float(t) for t in cuts], [float(t) for t in beats], fps
-    except (TypeError, ValueError, AttributeError) as e:
+        szenen = daten.get("szenen") or []
+        scenes = [(float(s["start"]), float(s["ende"])) for s in szenen]
+        return [float(t) for t in cuts], [float(t) for t in beats], fps, scenes
+    except (TypeError, ValueError, AttributeError, KeyError) as e:
         sys.exit("Broken measurements file %s: %s" % (datei, e))
 
 
@@ -41,10 +63,59 @@ def ereignisse(cuts, beats, fps):
     return [(typ, t, int(round(t * fps)) if fps else "") for typ, t in zeilen]
 
 
-def exportiere(ordner, format_="csv"):
-    if format_ != "csv":
-        sys.exit("Unsupported format: %s (only csv is supported)." % format_)
-    cuts, beats, fps = lies_messungen(ordner)
+def echte_fps(fps):
+    """Map a stored (possibly rounded) frame rate back to the exact rate."""
+    fps = float(fps)
+    for gerundet, exact in NTSC_FPS:
+        if abs(fps - gerundet) < 0.005:
+            return exact
+    return fps
+
+
+def timecode_basis(fps):
+    """Whole-number frame base for HH:MM:SS:FF (24 for 23.98, 30 for 29.97)."""
+    return max(1, int(round(float(fps))))
+
+
+def sekunden_zu_frame(sekunden, fps):
+    return int(round(float(sekunden) * float(fps)))
+
+
+def timecode(frame, basis):
+    frame = max(0, int(frame))
+    ff = frame % basis
+    total = frame // basis
+    ss = total % 60
+    mm = (total // 60) % 60
+    hh = total // 3600
+    return "%02d:%02d:%02d:%02d" % (hh, mm, ss, ff)
+
+
+def scene_boundary_frames(scenes, fps):
+    """Convert each scene boundary to a frame once: starts, then the last end."""
+    if not scenes:
+        return []
+    zeiten = [start for start, _ende in scenes] + [scenes[-1][1]]
+    return [sekunden_zu_frame(t, fps) for t in zeiten]
+
+
+def edl_text(titel, scenes, fps):
+    rate = echte_fps(fps)
+    basis = timecode_basis(fps)
+    frames = scene_boundary_frames(scenes, rate)
+    zeilen = ["TITLE: %s" % titel, "FCM: NON-DROP FRAME", ""]
+    nr = 1
+    for start, ende in zip(frames, frames[1:]):
+        if ende <= start:
+            continue
+        ein, aus = timecode(start, basis), timecode(ende, basis)
+        zeilen.append("%03d  %-8s V     C        %s %s %s %s" % (nr, "AX", ein, aus, ein, aus))
+        nr += 1
+    zeilen.append("")
+    return "\n".join(zeilen)
+
+
+def exportiere_csv(ordner, cuts, beats, fps):
     ziel = Path(ordner) / "ereignisse.csv"
     with open(ziel, "w", encoding="utf-8", newline="") as fh:
         schreiber = csv.writer(fh)
@@ -54,10 +125,30 @@ def exportiere(ordner, format_="csv"):
     return ziel
 
 
+def exportiere_edl(ordner, scenes, fps):
+    if not scenes:
+        sys.exit("No scenes found in the measurements. Run an analysis first.")
+    if not fps:
+        sys.exit("No frame rate (fps) found in the measurements.")
+    ziel = Path(ordner) / "schnitte.edl"
+    titel = Path(ordner).name.replace("\n", " ").strip() or "video-sense"
+    ziel.write_text(edl_text(titel, scenes, fps), encoding="utf-8")
+    return ziel
+
+
+def exportiere(ordner, format_="csv"):
+    cuts, beats, fps, scenes = lies_messungen(ordner)
+    if format_ == "csv":
+        return exportiere_csv(ordner, cuts, beats, fps)
+    if format_ == "edl":
+        return exportiere_edl(ordner, scenes, fps)
+    sys.exit("Unsupported format: %s (csv or edl)." % format_)
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("ordner", help="output folder of a finished analysis (contains anker.json)")
-    p.add_argument("--format", default="csv", help="output format (csv)")
+    p.add_argument("--format", default="csv", help="output format (csv or edl)")
     a = p.parse_args()
     ziel = exportiere(a.ordner, a.format)
     print(ziel)
