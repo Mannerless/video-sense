@@ -18,12 +18,26 @@ from scripts.bilddatei import schreibe_bild  # noqa: E402
 import test_stufen as T  # noqa: E402
 
 
+AUFRUF = "Aufruf: python tests/auswerten_echt.py <video> <ausgabeordner> <von> <bis> [x,y,b,h] [--verlauf]"
+
+
 def main():
     a = [x for x in sys.argv[1:] if not x.startswith("--")]
-    video, ordner, von, bis = a[0], a[1], float(a[2]), float(a[3])
-    aus = [int(v) for v in a[4].split(",")] if len(a) > 4 else None
+    try:
+        if len(a) < 4:
+            raise ValueError
+        video, ordner, von, bis = a[0], a[1], float(a[2]), float(a[3])
+        aus = [int(v) for v in a[4].split(",")] if len(a) > 4 else None
+        if aus is not None and len(aus) != 4:
+            raise ValueError
+    except ValueError:
+        print(AUFRUF, file=sys.stderr)
+        sys.exit(1)
     os.makedirs(ordner, exist_ok=True)
     v = versteckt(video, ordner, von, bis, aus, max_paare=120)
+    if v is None:
+        print(f"Video konnte nicht gelesen werden (could not read video): {video}", file=sys.stderr)
+        sys.exit(1)
     m, name, rel, karte, kon, kand = v["maske"], v["karte"], v["zuverlaessigkeit"], v["karte_bild"], v["kontrast"], v["kandidaten"]
     print(f"Urteil: {'VERSTECKT WAHRSCHEINLICH' if v['versteckt'] else 'nicht versteckt'} ({v['grund']}); "
           f"Sicht z {v['sicht_z']} Kante {v['sicht_kante']}")
