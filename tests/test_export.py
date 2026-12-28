@@ -193,11 +193,75 @@ class ExportEdlTest(unittest.TestCase):
             ziel = export.exportiere(tmp, "csv")
             self.assertEqual(lese(ziel), [["type", "seconds", "frame"], ["cut", "1.0", "25"]])
 
+    def test_csv_unchanged_when_video_path_present(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": "/videos/clip.mp4"},
+                           "schnitte": [1.0], "ton": {"beats": []}})
+            ziel = export.exportiere(tmp, "csv")
+            self.assertEqual(lese(ziel), [["type", "seconds", "frame"], ["cut", "1.0", "25"]])
+            self.assertFalse(Path(tmp, "schnitte.edl").exists())
+
+    def test_edl_from_clip_name_posix_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": "/home/me/videos/holiday.mp4"},
+                           "szenen": szenen(0.0, 1.2, 3.0)})
+            name = Path(tmp).name
+            text = edl_text(tmp)
+            self.assertEqual(text, (
+                "TITLE: %s\n"
+                "FCM: NON-DROP FRAME\n"
+                "\n"
+                "001  AX       V     C        00:00:00:00 00:00:01:05 00:00:00:00 00:00:01:05\n"
+                "* FROM CLIP NAME: holiday.mp4\n"
+                "002  AX       V     C        00:00:01:05 00:00:03:00 00:00:01:05 00:00:03:00\n"
+                "* FROM CLIP NAME: holiday.mp4\n"
+            ) % name)
+            self.assertNotIn("/home/me/videos/", text)
+
+    def test_edl_from_clip_name_windows_path(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": r"C:\Users\me\Videos\holiday.mp4"},
+                           "szenen": szenen(0.0, 1.2, 3.0)})
+            text = edl_text(tmp)
+            self.assertEqual(text.count("* FROM CLIP NAME: holiday.mp4"), 2)
+            self.assertNotIn(r"C:\Users\me\Videos", text)
+            self.assertNotIn("C:/Users/me/Videos", text)
+            lines = text.splitlines()
+            event_idx = [i for i, line in enumerate(lines) if re.match(r"^\d{3}  AX ", line)]
+            self.assertEqual(len(event_idx), 2)
+            for i in event_idx:
+                self.assertEqual(lines[i + 1], "* FROM CLIP NAME: holiday.mp4")
+
+    def test_edl_from_clip_name_after_each_event(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": "clip.mp4"},
+                           "szenen": szenen(0.0, 1.0, 2.0, 3.0)})
+            lines = edl_text(tmp).splitlines()
+            event_idx = [i for i, line in enumerate(lines) if re.match(r"^\d{3}  AX ", line)]
+            self.assertEqual(len(event_idx), 3)
+            for i in event_idx:
+                self.assertEqual(lines[i + 1], "* FROM CLIP NAME: clip.mp4")
+
+    def test_edl_omits_clip_name_when_path_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25}, "szenen": szenen(0.0, 1.0, 2.0)})
+            text = edl_text(tmp)
+            self.assertNotIn("FROM CLIP NAME", text)
+            self.assertEqual(len(edl_ereignisse(text)), 2)
+
+    def test_edl_omits_clip_name_when_path_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            schreibe(tmp, {"video": {"fps": 25, "pfad": ""}, "szenen": szenen(0.0, 1.0)})
+            text = edl_text(tmp)
+            self.assertNotIn("FROM CLIP NAME", text)
+            self.assertEqual(len(edl_ereignisse(text)), 1)
+
     def test_german_keys_only_in_lies_messungen(self):
         quelle = (ROOT / "scripts" / "export.py").read_text(encoding="utf-8")
         helper = quelle.split("def lies_messungen", 1)[1].split("\ndef ", 1)[0]
         rest = quelle.replace(helper, "")
-        for key in ('"szenen"', '"schnitte"', '"start"', '"ende"', '"video"', '"fps"', '"ton"', '"beats"'):
+        for key in ('"szenen"', '"schnitte"', '"start"', '"ende"', '"video"', '"fps"',
+                    '"ton"', '"beats"', '"pfad"'):
             self.assertIn(key, helper)
             self.assertNotIn(key, rest)
 

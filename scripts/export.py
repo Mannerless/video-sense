@@ -14,6 +14,8 @@ rounded to two decimals, so 23.98 / 29.97 / 59.94 are mapped back to the exact
 NTSC rates 24000/1001, 30000/1001 and 60000/1001 before seconds become frames.
 Each scene boundary is converted to a frame once and reused as the end of one
 event and the start of the next, so events never overlap and never leave gaps.
+When the measurements name a video file, each event is followed by
+`* FROM CLIP NAME: <file name>` (file name only, never the full path).
 """
 import argparse
 import csv
@@ -30,10 +32,20 @@ NTSC_FPS = (
 )
 
 
-def lies_messungen(ordner):
-    """Read anker.json and return (cuts, beats, fps, scenes). Only place with the German keys.
+def dateiname(pfad):
+    """Last path component, accepting both POSIX `/` and Windows `\\` separators."""
+    if pfad is None:
+        return ""
+    text = str(pfad).strip().replace("\\", "/").rstrip("/")
+    if not text:
+        return ""
+    return text.rsplit("/", 1)[-1]
 
-    scenes is a list of (start, ende) in seconds.
+
+def lies_messungen(ordner):
+    """Read anker.json and return (cuts, beats, fps, scenes, clip). Only place with the German keys.
+
+    scenes is a list of (start, ende) in seconds. clip is the video file name, or "".
     """
     datei = Path(ordner) / "anker.json"
     try:
@@ -48,10 +60,12 @@ def lies_messungen(ordner):
         cuts = daten.get("schnitte") or []
         ton = daten.get("ton") or {}
         beats = ton.get("beats") or []
-        fps = (daten.get("video") or {}).get("fps")
+        video = daten.get("video") or {}
+        fps = video.get("fps")
+        clip = dateiname(video.get("pfad"))
         szenen = daten.get("szenen") or []
         scenes = [(float(s["start"]), float(s["ende"])) for s in szenen]
-        return [float(t) for t in cuts], [float(t) for t in beats], fps, scenes
+        return [float(t) for t in cuts], [float(t) for t in beats], fps, scenes, clip
     except (TypeError, ValueError, AttributeError, KeyError) as e:
         sys.exit("Broken measurements file %s: %s" % (datei, e))
 
@@ -99,7 +113,7 @@ def scene_boundary_frames(scenes, fps):
     return [sekunden_zu_frame(t, fps) for t in zeiten]
 
 
-def edl_text(titel, scenes, fps):
+def edl_text(titel, scenes, fps, clip=""):
     rate = echte_fps(fps)
     basis = timecode_basis(fps)
     frames = scene_boundary_frames(scenes, rate)
@@ -110,6 +124,8 @@ def edl_text(titel, scenes, fps):
             continue
         ein, aus = timecode(start, basis), timecode(ende, basis)
         zeilen.append("%03d  %-8s V     C        %s %s %s %s" % (nr, "AX", ein, aus, ein, aus))
+        if clip:
+            zeilen.append("* FROM CLIP NAME: %s" % clip)
         nr += 1
     zeilen.append("")
     return "\n".join(zeilen)
@@ -125,23 +141,23 @@ def exportiere_csv(ordner, cuts, beats, fps):
     return ziel
 
 
-def exportiere_edl(ordner, scenes, fps):
+def exportiere_edl(ordner, scenes, fps, clip=""):
     if not scenes:
         sys.exit("No scenes found in the measurements. Run an analysis first.")
     if not fps:
         sys.exit("No frame rate (fps) found in the measurements.")
     ziel = Path(ordner) / "schnitte.edl"
     titel = Path(ordner).name.replace("\n", " ").strip() or "video-sense"
-    ziel.write_text(edl_text(titel, scenes, fps), encoding="utf-8")
+    ziel.write_text(edl_text(titel, scenes, fps, clip), encoding="utf-8")
     return ziel
 
 
 def exportiere(ordner, format_="csv"):
-    cuts, beats, fps, scenes = lies_messungen(ordner)
+    cuts, beats, fps, scenes, clip = lies_messungen(ordner)
     if format_ == "csv":
         return exportiere_csv(ordner, cuts, beats, fps)
     if format_ == "edl":
-        return exportiere_edl(ordner, scenes, fps)
+        return exportiere_edl(ordner, scenes, fps, clip)
     sys.exit("Unsupported format: %s (csv or edl)." % format_)
 
 
